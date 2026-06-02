@@ -1,0 +1,30 @@
+#version 430 core
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 1) buffer CellHeads {
+    uint cellHeads[];
+};
+
+layout(std430, binding = 10) readonly buffer TouchedCells {
+    uint touchedCells[];
+};
+
+layout(std430, binding = 11) coherent buffer TouchedCount {
+    uint touchedCount;
+};
+
+uniform uint uTouchedCount;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    // Zjisti kolik bunek bylo zmeneno
+    uint count = min(touchedCount, uTouchedCount);
+    if (id >= count) {
+        return;
+    }
+
+    // Vynuluj hlavicku bunky na "prazdno"
+    // TODO: zvazit if je potreba barrier pro sync
+    cellHeads[touchedCells[id]] = 0xFFFFFFFFu;
+}

@@ -1,0 +1,218 @@
+#version 430 core
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer PositionTypesIn {
+    vec4 positionTypes[];
+};
+
+layout(std430, binding = 2) readonly buffer VelocitiesIn {
+    vec4 velocities[];
+};
+
+layout(std430, binding = 5) writeonly buffer PositionTypesOut {
+    vec4 positionTypesOut[];
+};
+
+layout(std430, binding = 7) writeonly buffer VelocitiesOut {
+    vec4 velocitiesOut[];
+};
+
+layout(std430, binding = 8) readonly buffer AccelerationsIn {
+    vec4 accelerationsIn[];
+};
+
+layout(std430, binding = 9) writeonly buffer AccelerationsOut {
+    vec4 accelerationsOut[];
+};
+
+layout(std430, binding = 1) readonly buffer CellHeads {
+    uint cellHeads[];
+};
+
+layout(std430, binding = 6) readonly buffer ParticleNext {
+    uint particleNext[];
+};
+
+layout(std430, binding = 3) readonly buffer Interactions {
+    float interactions[];
+};
+
+uniform uint uParticleCount;
+uniform uint uSpeciesCount;
+uniform uint uGridResolution;
+uniform float uWorldRadius;
+uniform float uMinRadius;
+uniform float uMaxRadius;
+uniform float uMaxRadius2;
+uniform float uMinRadiusInv;
+uniform float uRadiusRangeInv;
+uniform float uInvWorldSize;
+uniform int uReach;
+uniform float uRepulsionStrength;
+uniform float uForceScale;
+uniform float uDamping;
+uniform float uMaxVelocity;
+uniform bool uEnableVelocityClamp;
+uniform float uBoundaryBounce;
+uniform bool uUseLeapfrog;
+uniform bool uUsePerSpeciesRadius;
+uniform float uPressureStrength;
+uniform float uDt;
+
+// Vypocita linearni index bunky z 3D souradnic
+uint cellIndex(ivec3 c) {
+    uint r = uGridResolution;
+    return uint(c.x) + uint(c.y) * r + uint(c.z) * r * r;
+}
+
+// Konvertuje svetovou pozici na bunku v gridu
+ivec3 positionToCell(vec3 p) {
+    vec3 normalized = clamp((p + vec3(uWorldRadius)) * uInvWorldSize, vec3(0.0), vec3(0.999999));
+    return ivec3(normalized * float(uGridResolution));
+}
+
+// Vypocita silu mezi castema podle vzdalenosti a typu interakce
+float forceCurve(float r, float attraction)
+{
+    float t = (r - uMinRadius) * uRadiusRangeInv;
+    float attract = attraction * (1.0 - abs(2.0 * t - 1.0));
+    float repulse = -uRepulsionStrength * (1.0 - r * uMinRadiusInv);
+    return mix(attract, repulse, step(r, uMinRadius));
+}
+
+vec3 clampVelocity(vec3 velocity) {
+    if (!uEnableVelocityClamp) {
+        return velocity;
+    }
+    float speed2 = dot(velocity, velocity);
+    float maxVelocity2 = uMaxVelocity * uMaxVelocity;
+    if (speed2 > maxVelocity2) {
+        velocity *= uMaxVelocity * inversesqrt(speed2);
+    }
+    return velocity;
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= uParticleCount) {
+        return;
+    }
+
+    // Ulozi si vlastni data
+    vec4 selfPositionType = positionTypes[id];
+    vec4 selfVelocity = velocities[id];
+    vec3 pos = selfPositionType.xyz;
+    vec3 totalForce = vec3(0.0);
+    float density = 0.0;
+    uint selfType = min(uint(selfPositionType.w + 0.5), uSpeciesCount - 1u);
+    uint baseInteraction = selfType * 16u;
+    const uint interactionMatrixSize = 256u;
+
+    int reach = uReach;
+    ivec3 baseCell = positionToCell(pos);
+    float maxRadius2 = uMaxRadius2;
+    int gridMax = int(uGridResolution) - 1;
+    int x0 = max(baseCell.x - reach, 0);
+    int y0 = max(baseCell.y - reach, 0);
+    int z0 = max(baseCell.z - reach, 0);
+    int x1 = min(baseCell.x + reach, gridMax);
+    int y1 = min(baseCell.y + reach, gridMax);
+    int z1 = min(baseCell.z + reach, gridMax);
+    float cellSize = (uWorldRadius * 2.0) / float(uGridResolution);
+    vec3 worldMin = vec3(-uWorldRadius);
+
+    // Iteruj pres vse bunky v dosahu
+    for (int z = z0; z <= z1; ++z) {
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x)
+            {
+                // rychly test bunky, kdyz je cela moc daleko tak ji preskocim
+                // tohle dela nejvetsi rozdil proti naivnimu prochazeni vseho
+                vec3 cellMin = worldMin + vec3(x, y, z) * cellSize;
+                vec3 cellMax = cellMin + vec3(cellSize);
+                vec3 outside = max(max(cellMin - pos, pos - cellMax), vec3(0.0));
+                if (dot(outside, outside) > maxRadius2) {
+                    continue;
+                }
+
+                uint cellId = cellIndex(ivec3(x, y, z));
+                // Iteruj pres veskery casti v bunce (linked list)
+                // neni to nejhezci na cteni, ale na GPU to funguje dobre
+                for (uint otherId = cellHeads[cellId]; otherId != 0xFFFFFFFFu; otherId = particleNext[otherId]) {
+                    if (otherId == id) {
+                        continue;
+                    }
+                    vec4 otherPositionType = positionTypes[otherId];
+                    vec3 delta = otherPositionType.xyz - pos;
+                    float r2 = dot(delta, delta);
+                    if (r2 > maxRadius2 || r2 < 0.00000001) {
+                        continue;
+                    }
+                    uint otherType = min(uint(otherPositionType.w + 0.5), uSpeciesCount - 1u);
+                    uint index = baseInteraction + otherType;
+                    float attraction = interactions[index];
+                    float pairRadius2 = maxRadius2;
+                    if (uUsePerSpeciesRadius) {
+                        // radius pro konkretni dvojici druhu
+                        float pairRadius = interactions[interactionMatrixSize + index];
+                        pairRadius2 = pairRadius * pairRadius;
+                        if (r2 > pairRadius2) {
+                            continue;
+                        }
+                    }
+                    float invR = inversesqrt(r2);
+                    float r = r2 * invR;
+                    if (uPressureStrength > 0.0 && r < uMinRadius) {
+                        density += 1.0 - (r * uMinRadiusInv);
+                    }
+                    totalForce += delta * invR * forceCurve(r, attraction);
+                }
+            }
+        }
+    }
+
+    if (uPressureStrength > 0.0) {
+        // tlak proti moc velkemu shluku castic
+        float forceLen2 = dot(totalForce, totalForce);
+        if (forceLen2 > 0.00000001) {
+            totalForce -= totalForce * inversesqrt(forceLen2) * (density * uPressureStrength);
+        }
+    }
+
+    // Vypocitej nove zrychleni
+    vec3 acceleration = totalForce * uForceScale;
+    vec3 velocity;
+    if (uUseLeapfrog) {
+        // leapfrog integrace pro vetsi stabilitu, explicit euler vic kmital
+        vec3 vHalf = clampVelocity(selfVelocity.xyz + accelerationsIn[id].xyz * (uDt * 0.5));
+        pos += vHalf * uDt;
+        velocity = clampVelocity((vHalf + acceleration * (uDt * 0.5)) * uDamping);
+    } else {
+        vec3 newVelocity = clampVelocity(selfVelocity.xyz + acceleration * uDt);
+        pos += newVelocity * uDt;
+        velocity = clampVelocity(newVelocity * uDamping);
+    }
+
+    // Odskok od hranic
+    vec3 limit = vec3(uWorldRadius);
+    if (pos.x < -limit.x || pos.x > limit.x) {
+        velocity.x *= -uBoundaryBounce;
+        pos.x = clamp(pos.x, -limit.x, limit.x);
+    }
+    if (pos.y < -limit.y || pos.y > limit.y) {
+        velocity.y *= -uBoundaryBounce;
+        pos.y = clamp(pos.y, -limit.y, limit.y);
+    }
+    if (pos.z < -limit.z || pos.z > limit.z) {
+        velocity.z *= -uBoundaryBounce;
+        pos.z = clamp(pos.z, -limit.z, limit.z);
+    }
+
+    // Uloz nove hodnoty
+    selfPositionType.xyz = pos;
+    selfVelocity.xyz = velocity;
+    positionTypesOut[id] = selfPositionType;
+    velocitiesOut[id] = selfVelocity;
+    accelerationsOut[id] = vec4(acceleration, 0.0);
+}
